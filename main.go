@@ -31,6 +31,9 @@ var planJSON []byte
 //go:embed schema.sql
 var schemaSQL string
 
+//go:embed openapi.yaml
+var openAPIYAML []byte
+
 type server struct {
 	db           *sql.DB
 	clientID     string
@@ -119,16 +122,39 @@ func (s *server) routes() http.Handler {
 		w.WriteHeader(204)
 	})
 	r.Route("/api/v1", func(r chi.Router) {
+		r.Use(cors)
+		r.Options("/*", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})
+		r.Get("/openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+			_, _ = w.Write(openAPIYAML)
+		})
 		r.Get("/plan", s.getPlan)
 		r.Post("/auth/google", s.google)
 		r.Post("/auth/refresh", s.refresh)
 		r.Group(func(r chi.Router) {
 			r.Use(s.authenticate)
+			r.Get("/me", s.getMe)
 			r.Get("/progress", s.getProgress)
 			r.Post("/progress", s.pushProgress)
 		})
 	})
 	return r
+}
+
+func cors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, If-None-Match")
+		w.Header().Set("Access-Control-Expose-Headers", "ETag")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
@@ -265,6 +291,8 @@ func (s *server) refresh(w http.ResponseWriter, r *http.Request) {
 
 type userKey struct{}
 
+const apiTokenPrefix = "ta_"
+
 func (s *server) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		header := r.Header.Get("Authorization")
@@ -272,8 +300,18 @@ func (s *server) authenticate(next http.Handler) http.Handler {
 			http.Error(w, "unauthorized", 401)
 			return
 		}
+		token := strings.TrimPrefix(header, "Bearer ")
+		if strings.HasPrefix(token, apiTokenPrefix) {
+			id, ok := s.authenticateAPIToken(r.Context(), token)
+			if !ok {
+				http.Error(w, "unauthorized", 401)
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey{}, id)))
+			return
+		}
 		claims := &jwt.RegisteredClaims{}
-		_, err := jwt.ParseWithClaims(strings.TrimPrefix(header, "Bearer "), claims, func(t *jwt.Token) (any, error) { return s.secret, nil }, jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer("tuntasalkitab-api"), jwt.WithAudience("tuntasalkitab-android"), jwt.WithExpirationRequired())
+		_, err := jwt.ParseWithClaims(token, claims, func(t *jwt.Token) (any, error) { return s.secret, nil }, jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer("tuntasalkitab-api"), jwt.WithAudience("tuntasalkitab-android"), jwt.WithExpirationRequired())
 		if err != nil {
 			http.Error(w, "unauthorized", 401)
 			return
@@ -285,6 +323,37 @@ func (s *server) authenticate(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey{}, id)))
 	})
+}
+
+func (s *server) authenticateAPIToken(ctx context.Context, token string) (int64, bool) {
+	if len(token) != len(apiTokenPrefix)+64 {
+		return 0, false
+	}
+	sum := sha256.Sum256([]byte(token))
+	hash := hex.EncodeToString(sum[:])
+	var tokenID, userID int64
+	err := s.db.QueryRowContext(ctx, `SELECT t.id, t.user_id FROM api_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?`, hash).Scan(&tokenID, &userID)
+	if err != nil {
+		return 0, false
+	}
+	_, _ = s.db.ExecContext(ctx, `UPDATE api_tokens SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?`, tokenID)
+	return userID, true
+}
+
+func (s *server) getMe(w http.ResponseWriter, r *http.Request) {
+	id, _ := r.Context().Value(userKey{}).(int64)
+	var u user
+	u.ID = id
+	err := s.db.QueryRowContext(r.Context(), `SELECT COALESCE(email,''), COALESCE(name,'') FROM users WHERE id = ?`, id).Scan(&u.Email, &u.Name)
+	if errors.Is(err, sql.ErrNoRows) {
+		http.Error(w, "unauthorized", 401)
+		return
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	respond(w, u)
 }
 
 func (s *server) getProgress(w http.ResponseWriter, r *http.Request) {

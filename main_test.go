@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -114,9 +116,9 @@ func TestAuthAndProgressSync(t *testing.T) {
 	if snapshot.Items[0].Completed || snapshot.Items[0].UpdatedAt <= 0 {
 		t.Fatalf("web uncheck not synced: %s", w.Body)
 	}
-	// The only tables are the website's original tables (and SQLite sequence).
+	// The only tables are the website's tables (and SQLite sequence).
 	var extra int
-	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT IN ('users','reading_progress','sqlite_sequence')`).Scan(&extra); err != nil || extra != 0 {
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT IN ('users','reading_progress','api_tokens','sqlite_sequence')`).Scan(&extra); err != nil || extra != 0 {
 		t.Fatalf("extra tables: %d %v", extra, err)
 	}
 	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('reading_progress') WHERE name='updated_at'`).Scan(&extra); err != nil || extra != 0 {
@@ -221,9 +223,98 @@ func TestLocalSQLiteBootstrap(t *testing.T) {
 			t.Fatal(err)
 		}
 		var count int
-		if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('users','reading_progress')`).Scan(&count); err != nil || count != 2 {
-			t.Fatalf("original schema: count=%d err=%v", count, err)
+		if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('users','reading_progress','api_tokens')`).Scan(&count); err != nil || count != 3 {
+			t.Fatalf("schema bootstrap: count=%d err=%v", count, err)
 		}
 		db.Close()
 	}
 }
+
+func TestPersonalAPITokenAndCORS(t *testing.T) {
+	s, db := testServer(t)
+
+	rawToken := "ta_" + strings.Repeat("ab", 32)
+	sum := sha256.Sum256([]byte(rawToken))
+	hash := hex.EncodeToString(sum[:])
+
+	if _, err := db.Exec(`INSERT INTO api_tokens (user_id, name, token_prefix, token_hash) VALUES (1, 'Dashboard', ?, ?)`, rawToken[:11], hash); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unknown or malformed ta_ tokens are rejected.
+	for _, bad := range []string{"ta_short", "ta_" + strings.Repeat("cd", 32)} {
+		if w := request(s, "GET", "/api/v1/me", "", bad); w.Code != 401 {
+			t.Fatalf("bad token %q: status %d, want 401", bad, w.Code)
+		}
+	}
+
+	// GET /api/v1/me returns authenticated user profile and CORS headers.
+	w := request(s, "GET", "/api/v1/me", "", rawToken)
+	if w.Code != 200 {
+		t.Fatalf("GET /api/v1/me: %d %s", w.Code, w.Body)
+	}
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("CORS Allow-Origin = %q, want *", got)
+	}
+	var me user
+	if err := json.Unmarshal(w.Body.Bytes(), &me); err != nil {
+		t.Fatal(err)
+	}
+	if me.ID != 1 || me.Email != "old@example.com" || me.Name != "Old" {
+		t.Fatalf("unexpected /me: %+v", me)
+	}
+
+	// last_used_at should be recorded.
+	var lastUsed sql.NullString
+	if err := db.QueryRow(`SELECT last_used_at FROM api_tokens WHERE token_hash = ?`, hash).Scan(&lastUsed); err != nil || !lastUsed.Valid || lastUsed.String == "" {
+		t.Fatalf("last_used_at not updated: %v err=%v", lastUsed, err)
+	}
+
+	// Read and write progress with personal API token.
+	w = request(s, "GET", "/api/v1/progress?since=0", "", rawToken)
+	if w.Code != 200 {
+		t.Fatalf("GET /api/v1/progress: %d %s", w.Code, w.Body)
+	}
+	var snapshot progressResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Items) != 1 || snapshot.Items[0].Day != 12 || !snapshot.Items[0].Completed {
+		t.Fatalf("unexpected progress snapshot: %+v", snapshot)
+	}
+
+	w = request(s, "POST", "/api/v1/progress", `{"items":[{"dayOfYear":5,"completed":true,"updatedAt":1738368000100}]}`, rawToken)
+	if w.Code != 200 {
+		t.Fatalf("POST /api/v1/progress: %d %s", w.Code, w.Body)
+	}
+
+	// Revoking the token immediately invalidates it.
+	if _, err := db.Exec(`DELETE FROM api_tokens WHERE token_hash = ?`, hash); err != nil {
+		t.Fatal(err)
+	}
+	if w := request(s, "GET", "/api/v1/progress?since=0", "", rawToken); w.Code != 401 {
+		t.Fatalf("revoked token accepted: %d", w.Code)
+	}
+
+	// CORS preflight OPTIONS succeeds without auth.
+	preflight := request(s, http.MethodOptions, "/api/v1/progress", "", "")
+	if preflight.Code != http.StatusNoContent {
+		t.Fatalf("OPTIONS preflight: %d", preflight.Code)
+	}
+	if preflight.Header().Get("Access-Control-Allow-Origin") != "*" || !strings.Contains(preflight.Header().Get("Access-Control-Allow-Headers"), "Authorization") {
+		t.Fatalf("missing CORS preflight headers: %v", preflight.Header())
+	}
+
+	// OpenAPI spec is served publicly with CORS headers.
+	spec := request(s, http.MethodGet, "/api/v1/openapi.yaml", "", "")
+	if spec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/openapi.yaml: %d", spec.Code)
+	}
+	if !strings.Contains(spec.Header().Get("Content-Type"), "yaml") || spec.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("unexpected openapi headers: %v", spec.Header())
+	}
+	if !strings.Contains(spec.Body.String(), "openapi: 3.1.0") {
+		t.Fatalf("unexpected openapi body")
+	}
+}
+

@@ -21,9 +21,13 @@ Defaults: SQLite at `./bible-tracker.db`, HTTP port `8494` (override with `PORT`
 | --- | --- |
 | `POST /auth/google` `{ "idToken": "…" }` | Verify Google ID token (signature, issuer, audience, expiry); return `{accessToken, refreshToken, expiresAt, user}`. |
 | `POST /auth/refresh` `{ "refreshToken": "…" }` | Return a new signed access/refresh pair; the old refresh token remains valid until its original expiry. |
-| `GET /progress?since=0` | Bearer auth; complete progress snapshot. Nonzero `since` is rejected. |
-| `POST /progress` `{ "items": [{"dayOfYear": 12, "completed": true, "updatedAt": 1738368000200}] }` | Bearer auth; batch up to 400 unique days 1–365, persist local intent and echo the stored status. |
+| `GET /me` | Bearer auth (Android JWT or personal API token); returns `{id, email, name}` for the authenticated user. |
+| `GET /progress?since=0` | Bearer auth (Android JWT or personal API token); complete progress snapshot. Nonzero `since` is rejected. |
+| `POST /progress` `{ "items": [{"dayOfYear": 12, "completed": true, "updatedAt": 1738368000200}] }` | Bearer auth (Android JWT or personal API token); batch up to 400 unique days 1–365, persist local intent and echo the stored status. |
 | `GET /plan` | Public reading plan `{version, days}`; supports `ETag` / `If-None-Match`. |
+| `GET /openapi.yaml` | Public OpenAPI 3.1 specification (see also [`openapi.yaml`](openapi.yaml)). |
+
+Personal API tokens (`ta_…`) are created and revoked from the website's `/api-token` page (stored as SHA-256 hashes in the shared `api_tokens` table) and grant read/write access to `/api/v1/me` and `/api/v1/progress`. CORS is enabled on `/api/v1/*` (`Access-Control-Allow-Origin: *`, `Authorization` & `Content-Type` headers) so browser-based custom interfaces can call the API directly.
 
 `GET /health` responds 204 when the database can be reached. Progress responses include `{serverTime, items}`; all times are epoch milliseconds. The Android app stores local changes first, pushes pending rows, applies the echo, then pulls `since=0`. Pushes overwrite the stored status regardless of the incoming timestamp. `updatedAt` in responses is the **response time**, synthesized to satisfy the Android DTO; it is **not** a durable modification time or delta cursor. Full pulls are at most 365 days.
 

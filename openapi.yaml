@@ -1,0 +1,285 @@
+openapi: 3.1.0
+info:
+  title: Tuntas Alkitab API
+  version: 1.0.0
+  description: >
+    HTTP JSON API untuk mengakses rencana bacaan 365 hari dan menyinkronkan
+    progres bacaan akun Tuntas Alkitab. Mendukung Personal API Token (`ta_...`)
+    yang dibuat dari halaman `/api-token` di tuntasalkitab.com, serta JWT untuk
+    aplikasi Android. CORS diaktifkan pada semua endpoint `/api/v1/*`.
+servers:
+  - url: https://api.tuntasalkitab.com
+    description: Production API
+  - url: http://localhost:8494
+    description: Local development
+tags:
+  - name: Account
+    description: Informasi akun yang terhubung dengan token.
+  - name: Reading Plan
+    description: Daftar bacaan Alkitab 365 hari (publik).
+  - name: Progress
+    description: Ambil dan perbarui progres bacaan harian (hari ke-1 sampai 365).
+  - name: Auth (Android)
+    description: Autentikasi Google ID token dan refresh token untuk aplikasi Android.
+  - name: System
+    description: Pemeriksaan kesehatan layanan.
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Cek kesehatan server dan database
+      responses:
+        "204":
+          description: Server dan database sehat.
+        "503":
+          description: Database tidak dapat dijangkau.
+  /api/v1/plan:
+    get:
+      tags: [Reading Plan]
+      summary: Ambil daftar rencana bacaan 365 hari
+      description: >
+        Endpoint publik (tanpa autentikasi). Mendukung caching dengan header
+        `ETag` dan `If-None-Match`.
+      parameters:
+        - name: If-None-Match
+          in: header
+          required: false
+          description: Nilai `ETag` dari respons sebelumnya untuk conditional GET.
+          schema:
+            type: string
+            example: '"a1b2c3..."'
+      responses:
+        "200":
+          description: Daftar bacaan lengkap 365 hari.
+          headers:
+            ETag:
+              description: SHA-256 hash dari isi rencana bacaan (dalam tanda kutip).
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanResponse"
+        "304":
+          description: Rencana bacaan belum berubah sejak `ETag` terakhir.
+  /api/v1/me:
+    get:
+      tags: [Account]
+      summary: Ambil profil akun yang terhubung
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Data pengguna terautentikasi.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "401":
+          description: Token tidak ada, tidak valid, atau sudah dicabut.
+  /api/v1/progress:
+    get:
+      tags: [Progress]
+      summary: Ambil seluruh progres bacaan akun
+      description: >
+        Mengembalikan snapshot lengkap progres bacaan. Hari yang tidak muncul
+        di array `items` (atau bernilai `completed: false`) berarti belum dibaca.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: since
+          in: query
+          required: false
+          description: >
+            Opsional, hanya menerima `0` atau kosong (snapshot penuh). Nilai
+            selain `0` ditolak dengan HTTP 400.
+          schema:
+            type: integer
+            enum: [0]
+            default: 0
+      responses:
+        "200":
+          description: Snapshot progres bacaan akun.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProgressResponse"
+        "400":
+          description: Parameter `since` bukan `0`.
+        "401":
+          description: Token tidak ada, tidak valid, atau sudah dicabut.
+    post:
+      tags: [Progress]
+      summary: Perbarui progres bacaan (batch)
+      description: >
+        Menyimpan status bacaan hingga 400 hari unik dalam satu permintaan.
+        `dayOfYear` harus antara 1 dan 365, tanpa duplikat, dan `updatedAt`
+        harus bilangan bulat positif (epoch milliseconds, misalnya `Date.now()`).
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PushProgressRequest"
+      responses:
+        "200":
+          description: Status progres yang berhasil disimpan.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProgressResponse"
+        "400":
+          description: JSON tidak valid, `dayOfYear` di luar 1–365, duplikat hari, `updatedAt <= 0`, atau lebih dari 400 item.
+        "401":
+          description: Token tidak ada, tidak valid, atau sudah dicabut.
+  /api/v1/auth/google:
+    post:
+      tags: [Auth (Android)]
+      summary: Tukar Google ID token dengan JWT akses & refresh
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [idToken]
+              additionalProperties: false
+              properties:
+                idToken:
+                  type: string
+      responses:
+        "200":
+          description: Pasangan JWT akses/refresh dan data pengguna.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "400":
+          description: Permintaan tidak valid atau `idToken` kosong.
+        "401":
+          description: Google ID token tidak valid atau kedaluwarsa.
+  /api/v1/auth/refresh:
+    post:
+      tags: [Auth (Android)]
+      summary: Terbitkan JWT akses baru menggunakan refresh token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              additionalProperties: false
+              properties:
+                refreshToken:
+                  type: string
+      responses:
+        "200":
+          description: Pasangan JWT akses/refresh baru.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "400":
+          description: JSON tidak valid.
+        "401":
+          description: Refresh token tidak valid atau kedaluwarsa.
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: >
+        Personal API Token (`ta_...`) dari `/api-token` di tuntasalkitab.com,
+        atau JWT akses dari `/api/v1/auth/google`.
+  schemas:
+    User:
+      type: object
+      required: [id, email, name]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 42
+        email:
+          type: string
+          format: email
+          example: "pembaca@example.com"
+        name:
+          type: string
+          example: "Budi Santoso"
+    PlanResponse:
+      type: object
+      required: [version, days]
+      properties:
+        version:
+          type: string
+          description: SHA-256 hex digest dari rencana bacaan.
+          example: "e3b0c44298fc1c149afbf4c8996fb924..."
+        days:
+          type: object
+          description: Peta dari nomor hari (`"1"` sampai `"365"`) ke perikop bacaan.
+          additionalProperties:
+            type: string
+          example:
+            "1": "Kej. 1-3"
+            "2": "Kej. 4-7"
+            "365": "Why. 19-22"
+    ProgressItem:
+      type: object
+      required: [dayOfYear, completed, updatedAt]
+      additionalProperties: false
+      properties:
+        dayOfYear:
+          type: integer
+          minimum: 1
+          maximum: 365
+          example: 12
+        completed:
+          type: boolean
+          example: true
+        updatedAt:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Timestamp epoch milliseconds (wajib > 0 saat POST).
+          example: 1738368000200
+    ProgressResponse:
+      type: object
+      required: [serverTime, items]
+      properties:
+        serverTime:
+          type: integer
+          format: int64
+          description: Waktu server saat respons dibuat (epoch milliseconds).
+          example: 1738368000500
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProgressItem"
+    PushProgressRequest:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          maxItems: 400
+          items:
+            $ref: "#/components/schemas/ProgressItem"
+    AuthResponse:
+      type: object
+      required: [accessToken, refreshToken, expiresAt, user]
+      properties:
+        accessToken:
+          type: string
+        refreshToken:
+          type: string
+        expiresAt:
+          type: integer
+          format: int64
+          description: Waktu kedaluwarsa `accessToken` dalam epoch milliseconds.
+        user:
+          $ref: "#/components/schemas/User"
