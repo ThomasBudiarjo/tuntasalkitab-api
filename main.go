@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ThomasBudiarjo/tuntasalkitab-api/internal/rounds"
 	"github.com/go-chi/chi/v5"
 	"github.com/golang-jwt/jwt/v5"
 	_ "github.com/tursodatabase/libsql-client-go/libsql"
@@ -134,10 +135,16 @@ func (s *server) routes() http.Handler {
 		r.Post("/auth/google", s.google)
 		r.Post("/auth/refresh", s.refresh)
 		r.Group(func(r chi.Router) {
-			r.Use(s.authenticate)
+			r.Use(s.authenticate(true))
 			r.Get("/me", s.getMe)
 			r.Get("/progress", s.getProgress)
 			r.Post("/progress", s.pushProgress)
+		})
+		r.Group(func(r chi.Router) {
+			r.Use(s.authenticate(false))
+			r.Get("/rounds", s.getRounds)
+			r.Post("/rounds/start", s.switchRound(false))
+			r.Post("/rounds/restore", s.switchRound(true))
 		})
 	})
 	return r
@@ -293,36 +300,38 @@ type userKey struct{}
 
 const apiTokenPrefix = "ta_"
 
-func (s *server) authenticate(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		header := r.Header.Get("Authorization")
-		if !strings.HasPrefix(header, "Bearer ") {
-			http.Error(w, "unauthorized", 401)
-			return
-		}
-		token := strings.TrimPrefix(header, "Bearer ")
-		if strings.HasPrefix(token, apiTokenPrefix) {
-			id, ok := s.authenticateAPIToken(r.Context(), token)
-			if !ok {
+func (s *server) authenticate(allowPersonal bool) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			header := r.Header.Get("Authorization")
+			if !strings.HasPrefix(header, "Bearer ") {
+				http.Error(w, "unauthorized", 401)
+				return
+			}
+			token := strings.TrimPrefix(header, "Bearer ")
+			if allowPersonal && strings.HasPrefix(token, apiTokenPrefix) {
+				id, ok := s.authenticateAPIToken(r.Context(), token)
+				if !ok {
+					http.Error(w, "unauthorized", 401)
+					return
+				}
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey{}, id)))
+				return
+			}
+			claims := &jwt.RegisteredClaims{}
+			_, err := jwt.ParseWithClaims(token, claims, func(t *jwt.Token) (any, error) { return s.secret, nil }, jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer("tuntasalkitab-api"), jwt.WithAudience("tuntasalkitab-android"), jwt.WithExpirationRequired())
+			if err != nil {
+				http.Error(w, "unauthorized", 401)
+				return
+			}
+			id, err := strconv.ParseInt(claims.Subject, 10, 64)
+			if err != nil || id <= 0 {
 				http.Error(w, "unauthorized", 401)
 				return
 			}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey{}, id)))
-			return
-		}
-		claims := &jwt.RegisteredClaims{}
-		_, err := jwt.ParseWithClaims(token, claims, func(t *jwt.Token) (any, error) { return s.secret, nil }, jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer("tuntasalkitab-api"), jwt.WithAudience("tuntasalkitab-android"), jwt.WithExpirationRequired())
-		if err != nil {
-			http.Error(w, "unauthorized", 401)
-			return
-		}
-		id, err := strconv.ParseInt(claims.Subject, 10, 64)
-		if err != nil || id <= 0 {
-			http.Error(w, "unauthorized", 401)
-			return
-		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey{}, id)))
-	})
+		})
+	}
 }
 
 func (s *server) authenticateAPIToken(ctx context.Context, token string) (int64, bool) {
@@ -354,6 +363,43 @@ func (s *server) getMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respond(w, u)
+}
+
+func (s *server) getRounds(w http.ResponseWriter, r *http.Request) {
+	history, err := rounds.Load(r.Context(), s.db, r.Context().Value(userKey{}).(int64))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	respond(w, history)
+}
+
+func (s *server) switchRound(restore bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Version   *int64 `json:"version"`
+			Name      string `json:"name"`
+			RestoreID int64  `json:"restoreId"`
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		if req.Version == nil || *req.Version < 0 || req.RestoreID < 0 || restore != (req.RestoreID > 0) {
+			http.Error(w, "invalid round request", 400)
+			return
+		}
+		err := rounds.Switch(r.Context(), s.db, r.Context().Value(userKey{}).(int64), *req.Version, req.Name, req.RestoreID)
+		switch {
+		case err == nil:
+			w.WriteHeader(http.StatusNoContent)
+		case errors.Is(err, rounds.ErrInvalid):
+			http.Error(w, "invalid round request", 400)
+		case errors.Is(err, rounds.ErrConflict):
+			http.Error(w, "reload round history", 409)
+		default:
+			fail(w, err)
+		}
+	}
 }
 
 func (s *server) getProgress(w http.ResponseWriter, r *http.Request) {
@@ -414,14 +460,30 @@ func (s *server) pushProgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
+	uid := r.Context().Value(userKey{})
+	var version int64
+	if err := tx.QueryRowContext(r.Context(), `SELECT COALESCE((SELECT version FROM reading_rounds WHERE user_id=?),0)`, uid).Scan(&version); err != nil {
+		fail(w, err)
+		return
+	}
 	result := progressResponse{Items: make([]progress, 0, len(req.Items))}
 	for _, p := range req.Items {
+		if p.UpdatedAt < version {
+			// Echo the active round's value instead of replaying an older offline edit.
+			err := tx.QueryRowContext(r.Context(), `SELECT COALESCE((SELECT completed FROM reading_progress WHERE user_id=? AND day_of_year=?),0)`, uid, p.Day).Scan(&p.Completed)
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			result.Items = append(result.Items, p)
+			continue
+		}
 		var completedAt any
 		if p.Completed {
 			completedAt = time.Now().UTC().Format("2006-01-02 15:04:05")
 		}
 		_, err = tx.ExecContext(r.Context(), `INSERT INTO reading_progress (user_id,day_of_year,completed,completed_at) VALUES (?,?,?,?)
-		ON CONFLICT(user_id,day_of_year) DO UPDATE SET completed=excluded.completed,completed_at=excluded.completed_at`, r.Context().Value(userKey{}), p.Day, p.Completed, completedAt)
+		ON CONFLICT(user_id,day_of_year) DO UPDATE SET completed=excluded.completed,completed_at=excluded.completed_at`, uid, p.Day, p.Completed, completedAt)
 		if err != nil {
 			fail(w, err)
 			return

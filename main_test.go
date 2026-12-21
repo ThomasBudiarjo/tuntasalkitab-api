@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ThomasBudiarjo/tuntasalkitab-api/internal/rounds"
 	"github.com/golang-jwt/jwt/v5"
 	"google.golang.org/api/idtoken"
 )
@@ -118,7 +120,7 @@ func TestAuthAndProgressSync(t *testing.T) {
 	}
 	// The only tables are the website's tables (and SQLite sequence).
 	var extra int
-	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT IN ('users','reading_progress','api_tokens','sqlite_sequence')`).Scan(&extra); err != nil || extra != 0 {
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT IN ('users','reading_progress','api_tokens','reading_rounds','reading_archives','archived_days','sqlite_sequence')`).Scan(&extra); err != nil || extra != 0 {
 		t.Fatalf("extra tables: %d %v", extra, err)
 	}
 	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('reading_progress') WHERE name='updated_at'`).Scan(&extra); err != nil || extra != 0 {
@@ -213,6 +215,81 @@ func TestValidationAndPlan(t *testing.T) {
 	}
 }
 
+func TestRoundsAndOfflineProgress(t *testing.T) {
+	s, _ := testServer(t)
+	w := request(s, "POST", "/api/v1/auth/google", `{"idToken":"valid"}`, "")
+	var auth struct{ AccessToken, RefreshToken string }
+	if err := json.Unmarshal(w.Body.Bytes(), &auth); err != nil {
+		t.Fatal(err)
+	}
+	for _, token := range []string{"", auth.RefreshToken} {
+		checkRoundsDenied(t, s, token)
+	}
+	load := func() rounds.History {
+		t.Helper()
+		w := request(s, "GET", "/api/v1/rounds", "", auth.AccessToken)
+		var h rounds.History
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &h) != nil {
+			t.Fatalf("history: %d %s", w.Code, w.Body)
+		}
+		return h
+	}
+	switchRound := func(action, body string, want int) {
+		t.Helper()
+		w := request(s, "POST", "/api/v1/rounds/"+action, body, auth.AccessToken)
+		if w.Code != want || (want == 204 && w.Body.Len() != 0) {
+			t.Fatalf("%s %s: got %d %s, want %d", action, body, w.Code, w.Body, want)
+		}
+	}
+	if h := load(); h.Version != 0 || h.Completed != 1 || h.Name == "" || h.Archives == nil || len(h.Archives) != 0 {
+		t.Fatalf("initial: %+v", h)
+	}
+	switchRound("start", `{"name":"First"}`, 400)
+	switchRound("start", `{"version":0,"name":" "}`, 400)
+	switchRound("start", `{"version":0,"name":"First","restoreId":1}`, 400)
+	switchRound("restore", `{"version":0,"name":"First"}`, 400)
+	switchRound("restore", `{"version":0,"name":"First","restoreId":-1}`, 400)
+	switchRound("restore", `{"version":0,"name":"First","restoreId":99}`, 409)
+	switchRound("start", `{"version":0,"name":"First"}`, 204)
+	h := load()
+	if h.Version <= 0 || h.Completed != 0 || len(h.Archives) != 1 {
+		t.Fatalf("after start: %+v", h)
+	}
+	a := h.Archives[0]
+	if a.Name != "First" || a.ArchivedAt != h.Version || len(a.Days) != 1 || a.Days[0].Day != 12 || a.Days[0].CompletedAt == "" {
+		t.Fatalf("archive: %+v", a)
+	}
+	switchRound("restore", fmt.Sprintf(`{"version":0,"name":"Second","restoreId":%d}`, a.ID), 409)
+	switchRound("restore", fmt.Sprintf(`{"version":%d,"name":"Second","restoreId":%d}`, h.Version, a.ID), 204)
+	restored := load()
+	if restored.Version <= h.Version || restored.Name != "First" || restored.Completed != 1 || len(restored.Archives) != 0 {
+		t.Fatalf("after restore: %+v", restored)
+	}
+	// Ignore both stale edits, but accept the edit at the exact switch time.
+	body := fmt.Sprintf(`{"items":[{"dayOfYear":12,"completed":false,"updatedAt":%d},{"dayOfYear":15,"completed":true,"updatedAt":1},{"dayOfYear":22,"completed":true,"updatedAt":%d}]}`, h.Version, restored.Version)
+	w = request(s, "POST", "/api/v1/progress", body, auth.AccessToken)
+	var echo progressResponse
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &echo) != nil || echo.ServerTime <= 0 || len(echo.Items) != 3 ||
+		echo.Items[0] != (progress{12, true, echo.ServerTime}) || echo.Items[1] != (progress{15, false, echo.ServerTime}) || echo.Items[2] != (progress{22, true, echo.ServerTime}) {
+		t.Fatalf("echo: %d %s", w.Code, w.Body)
+	}
+	w = request(s, "GET", "/api/v1/progress?since=0", "", auth.AccessToken)
+	var snapshot progressResponse
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &snapshot) != nil || len(snapshot.Items) != 2 ||
+		snapshot.Items[0].Day != 12 || !snapshot.Items[0].Completed || snapshot.Items[1].Day != 22 || !snapshot.Items[1].Completed {
+		t.Fatalf("snapshot: %d %s", w.Code, w.Body)
+	}
+}
+
+func checkRoundsDenied(t *testing.T, s *server, token string) {
+	t.Helper()
+	for _, endpoint := range []struct{ method, path string }{{"GET", "/rounds"}, {"POST", "/rounds/start"}, {"POST", "/rounds/restore"}} {
+		if w := request(s, endpoint.method, "/api/v1"+endpoint.path, "", token); w.Code != 401 {
+			t.Fatalf("%s: got %d, want 401", endpoint.path, w.Code)
+		}
+	}
+}
+
 func TestLocalSQLiteBootstrap(t *testing.T) {
 	t.Setenv("TURSO_DATABASE_URL", "")
 	t.Setenv("TURSO_AUTH_TOKEN", "")
@@ -223,7 +300,7 @@ func TestLocalSQLiteBootstrap(t *testing.T) {
 			t.Fatal(err)
 		}
 		var count int
-		if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('users','reading_progress','api_tokens')`).Scan(&count); err != nil || count != 3 {
+		if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('users','reading_progress','api_tokens','reading_rounds','reading_archives','archived_days')`).Scan(&count); err != nil || count != 6 {
 			t.Fatalf("schema bootstrap: count=%d err=%v", count, err)
 		}
 		db.Close()
@@ -240,6 +317,8 @@ func TestPersonalAPITokenAndCORS(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO api_tokens (user_id, name, token_prefix, token_hash) VALUES (1, 'Dashboard', ?, ?)`, rawToken[:11], hash); err != nil {
 		t.Fatal(err)
 	}
+
+	checkRoundsDenied(t, s, rawToken)
 
 	// Unknown or malformed ta_ tokens are rejected.
 	for _, bad := range []string{"ta_short", "ta_" + strings.Repeat("cd", 32)} {
@@ -317,4 +396,3 @@ func TestPersonalAPITokenAndCORS(t *testing.T) {
 		t.Fatalf("unexpected openapi body")
 	}
 }
-

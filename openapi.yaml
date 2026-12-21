@@ -19,6 +19,8 @@ tags:
     description: Daftar bacaan Alkitab 365 hari (publik).
   - name: Progress
     description: Ambil dan perbarui progres bacaan harian (hari ke-1 sampai 365).
+  - name: Rounds
+    description: Riwayat putaran bacaan (hanya JWT akses Android).
   - name: Auth (Android)
     description: Autentikasi Google ID token dan refresh token untuk aplikasi Android.
   - name: System
@@ -115,6 +117,9 @@ paths:
         Menyimpan status bacaan hingga 400 hari unik dalam satu permintaan.
         `dayOfYear` harus antara 1 dan 365, tanpa duplikat, dan `updatedAt`
         harus bilangan bulat positif (epoch milliseconds, misalnya `Date.now()`).
+        Jika `updatedAt` lebih kecil dari `version` putaran aktif, perubahan
+        diabaikan dan respons berisi status saat ini (false jika belum ada).
+        Setelah menerima respons, ambil snapshot lengkap dengan `since=0`.
       security:
         - BearerAuth: []
       requestBody:
@@ -125,7 +130,7 @@ paths:
               $ref: "#/components/schemas/PushProgressRequest"
       responses:
         "200":
-          description: Status progres yang berhasil disimpan.
+          description: Status progres putaran aktif untuk setiap hari yang dikirim.
           content:
             application/json:
               schema:
@@ -134,6 +139,65 @@ paths:
           description: JSON tidak valid, `dayOfYear` di luar 1–365, duplikat hari, `updatedAt <= 0`, atau lebih dari 400 item.
         "401":
           description: Token tidak ada, tidak valid, atau sudah dicabut.
+  /api/v1/rounds:
+    get:
+      tags: [Rounds]
+      summary: Ambil putaran aktif dan semua arsip akun
+      security: [{AndroidJWT: []}]
+      responses:
+        "200":
+          description: Riwayat putaran bacaan.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RoundHistory"
+        "401":
+          description: JWT akses Android diperlukan.
+  /api/v1/rounds/start:
+    post:
+      tags: [Rounds]
+      summary: Arsipkan putaran aktif dan mulai putaran kosong
+      security: [{AndroidJWT: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SwitchRound"
+      responses:
+        "204":
+          description: Putaran baru dimulai.
+        "400":
+          description: Permintaan tidak valid.
+        "401":
+          description: JWT akses Android diperlukan.
+        "409":
+          description: Putaran berubah. Ambil kembali riwayat putaran.
+  /api/v1/rounds/restore:
+    post:
+      tags: [Rounds]
+      summary: Arsipkan putaran aktif dan aktifkan kembali arsip pilihan
+      security: [{AndroidJWT: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/SwitchRound"
+                - type: object
+                  required: [restoreId]
+                  properties:
+                    restoreId: {type: integer, format: int64, minimum: 1, description: ID arsip yang akan diaktifkan.}
+      responses:
+        "204":
+          description: Arsip diaktifkan.
+        "400":
+          description: Permintaan tidak valid.
+        "401":
+          description: JWT akses Android diperlukan.
+        "409":
+          description: Putaran berubah. Ambil kembali riwayat putaran.
   /api/v1/auth/google:
     post:
       tags: [Auth (Android)]
@@ -188,6 +252,11 @@ paths:
           description: Refresh token tidak valid atau kedaluwarsa.
 components:
   securitySchemes:
+    AndroidJWT:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Hanya JWT akses Android, bukan Personal API Token atau refresh token.
     BearerAuth:
       type: http
       scheme: bearer
@@ -195,6 +264,41 @@ components:
         Personal API Token (`ta_...`) dari `/api-token` di tuntasalkitab.com,
         atau JWT akses dari `/api/v1/auth/google`.
   schemas:
+    SwitchRound:
+      type: object
+      required: [version, name]
+      properties:
+        version: {type: integer, format: int64, minimum: 0, description: Versi dari GET /api/v1/rounds.}
+        name: {type: string, description: Nama untuk mengarsipkan putaran aktif sebelum beralih.}
+    RoundHistory:
+      type: object
+      required: [version, name, completed, finished, archives]
+      properties:
+        version:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Waktu terakhir berganti putaran (epoch milliseconds), awalnya 0.
+        name: {type: string, description: Nama putaran aktif.}
+        completed: {type: integer, description: Jumlah hari yang sudah dibaca dalam putaran aktif.}
+        finished: {type: integer, description: Jumlah putaran yang sudah selesai.}
+        archives:
+          type: array
+          items:
+            type: object
+            required: [id, name, archivedAt, days]
+            properties:
+              id: {type: integer, format: int64}
+              name: {type: string}
+              archivedAt: {type: integer, format: int64, description: Waktu pengarsipan (epoch milliseconds).}
+              days:
+                type: array
+                items:
+                  type: object
+                  required: [day, completedAt]
+                  properties:
+                    day: {type: integer, minimum: 1, maximum: 365}
+                    completedAt: {type: string}
     User:
       type: object
       required: [id, email, name]

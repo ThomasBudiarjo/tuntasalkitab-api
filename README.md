@@ -24,12 +24,21 @@ Defaults: SQLite at `./bible-tracker.db`, HTTP port `8494` (override with `PORT`
 | `GET /me` | Bearer auth (Android JWT or personal API token); returns `{id, email, name}` for the authenticated user. |
 | `GET /progress?since=0` | Bearer auth (Android JWT or personal API token); complete progress snapshot. Nonzero `since` is rejected. |
 | `POST /progress` `{ "items": [{"dayOfYear": 12, "completed": true, "updatedAt": 1738368000200}] }` | Bearer auth (Android JWT or personal API token); batch up to 400 unique days 1–365, persist local intent and echo the stored status. |
+| `GET /rounds` | Android access JWT only. Returns `{version, name, completed, finished, archives}` for this account. |
+| `POST /rounds/start` `{"version":0,"name":"Bacaan 2025"}` | Android access JWT only. Archive completed days and start an empty round. |
+| `POST /rounds/restore` `{"version":1767225600000,"name":"Bacaan 2026","restoreId":1}` | Android access JWT only. Archive current progress if nonempty and move the selected archive back to active progress. |
 | `GET /plan` | Public reading plan `{version, days}`; supports `ETag` / `If-None-Match`. |
 | `GET /openapi.yaml` | Public OpenAPI 3.1 specification (see also [`openapi.yaml`](openapi.yaml)). |
 
 Personal API tokens (`ta_…`) are created and revoked from the website's `/api-token` page (stored as SHA-256 hashes in the shared `api_tokens` table) and grant read/write access to `/api/v1/me` and `/api/v1/progress`. CORS is enabled on `/api/v1/*` (`Access-Control-Allow-Origin: *`, `Authorization` & `Content-Type` headers) so browser-based custom interfaces can call the API directly.
 
-`GET /health` responds 204 when the database can be reached. Progress responses include `{serverTime, items}`; all times are epoch milliseconds. The Android app stores local changes first, pushes pending rows, applies the echo, then pulls `since=0`. Pushes overwrite the stored status regardless of the incoming timestamp. `updatedAt` in responses is the **response time**, synthesized to satisfy the Android DTO; it is **not** a durable modification time or delta cursor. Full pulls are at most 365 days.
+`GET /health` responds 204 when the database can be reached. Progress responses include `{serverTime, items}`; all progress times are epoch milliseconds. The Android app stores local changes first, pushes pending rows, applies the echo, then pulls `since=0`. Items with `updatedAt` **older than the last round switch** are ignored and echo the active round's status (`false` for an absent day). Other items overwrite the stored status. `updatedAt` in responses is the **response time**, synthesized to satisfy the Android DTO; it is **not** a durable modification time or delta cursor. Full pulls are at most 365 days.
+
+### Reading rounds
+
+`GET /rounds` reports the active `name`, its `completed` day count, and the number of `finished` 365-day rounds including the active one. Each archive contains `{id, name, archivedAt, days}`; each completed day contains `{day, completedAt}` with the stored completion time as a string. `archivedAt` and the last switch `version` are epoch milliseconds; `version` starts at `0`.
+
+For both switches send the latest `version` and a `name` for the **outgoing** round (1–80 characters after trimming). For restore, send the positive archive ID as `restoreId`. Both return `204` without a body on success; reload rounds and progress. Invalid requests return `400`. A stale version, unavailable archive, or starting from an empty round returns `409`; reload history before deciding whether to retry. Missing credentials, refresh tokens and personal tokens return `401`.
 
 ## Proposed Android-side reconciliation (not implemented yet)
 
@@ -39,13 +48,13 @@ The app should persist the last **successfully reconciled set of completed days 
 
 If writes from the website or another phone can race with reconciliation, app-only comparison is insufficient: a server edit between the pull and push can still be overwritten. For robust protection **without changing the database**, a future API revision can return a hash/ETag of the complete progress set and require the same value (`If-Match`) on a transactional conditional batch write; if it differs, return `409` so the app fetches again and re-evaluates rather than overwriting unseen changes. This requires coordinated Android **and API code** changes, but no new Turso schema. A hash of current state cannot reveal intermediate edits that return to the same state.
 
-**Current Android/API code has not implemented this flow.** Android `SyncRepository` currently pushes pending local rows first and then pulls the server snapshot; it stores `lastSyncAt`, not a per-day reconciliation baseline. The API currently accepts unconditional progress pushes; it cannot decide which source the user prefers. Both sides need code changes before choice/automatic-addition/conditional-write behavior exists.
+**Current Android/API code has not implemented this flow.** Android `SyncRepository` currently pushes pending local rows first and then pulls the server snapshot; it stores `lastSyncAt`, not a per-day reconciliation baseline. The API accepts unconditional progress pushes within a round; it cannot decide which source the user prefers. Both sides need code changes before choice/automatic-addition/conditional-write behavior exists.
 
-## Unchanged shared database
+## Shared database
 
-**No migration or schema change is performed on Turso.** The API uses only the website's existing `users` and `reading_progress` tables and columns. Only a new local SQLite file is initialized with the website's original schema. The reading plan is copied from the website's embedded `internal/reading/plan.json`, not put into a table. Do not deploy the closed, unmerged mobile API PR from the web repository alongside this implementation; it changes the shared schema.
+**The website owns the Turso schema.** Deploy its `reading_rounds`, `reading_archives` and `archived_days` tables before this API, since progress pushes also check `reading_rounds`. The API runs `schema.sql` only on local SQLite. `reading_progress` holds the active round. The reading plan is copied from the website's embedded `internal/reading/plan.json`, not put into a table.
 
-**Sync tradeoff:** the website sets `completed_at=NULL` on an uncheck, so this schema cannot tell when that change occurred. Full snapshots include unchecked rows, but there is no reliable last-write-wins conflict resolution across offline devices and website edits. The last push received by the API wins; a later website toggle can overwrite it, and a delayed offline push can overwrite a newer website toggle. Concurrent local edits during a sync may also be lost when the Android client applies a fresh synthetic snapshot timestamp. Do not promise chronological ordering without storing modification times somewhere.
+**Sync tradeoff:** the website sets `completed_at=NULL` on an uncheck, so this schema cannot tell when that change occurred. Full snapshots include unchecked rows, but there is no reliable last-write-wins conflict resolution across offline devices and website edits. Within a round the last accepted push wins; a later website toggle can overwrite it, and a delayed offline push can overwrite a newer website toggle. The round cutoff depends on the client's clock. Concurrent local edits during a sync may also be lost when the Android client applies a fresh synthetic snapshot timestamp. Do not promise chronological ordering without storing modification times somewhere.
 
 **Authentication tradeoff:** access tokens expire after 15 minutes. Refresh tokens are signed JWTs valid for up to 30 days from Google sign-in; refreshing does not extend that deadline. With no token table, used refresh tokens cannot be revoked or made single-use—replays remain valid until expiry. Rotate `API_TOKEN_SECRET` to invalidate *all* tokens. There is no server logout endpoint in the Android contract; sign-out only removes local credentials. HTTPS is required outside local development.
 
