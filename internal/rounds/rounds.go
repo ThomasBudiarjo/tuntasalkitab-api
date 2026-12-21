@@ -35,6 +35,17 @@ type History struct {
 	Archives  []Archive `json:"archives"`
 }
 
+// Web checks use Go timestamps (including older monotonic suffixes); API checks use UTC SQL timestamps.
+func CompletionTime(raw string) time.Time {
+	raw, _, _ = strings.Cut(raw, " m=")
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05 -0700 MST", "2006-01-02 15:04:05"} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t.In(Jakarta)
+		}
+	}
+	return time.Time{}
+}
+
 func Load(ctx context.Context, db *sql.DB, uid int64) (History, error) {
 	h := History{Archives: []Archive{}}
 	tx, err := db.BeginTx(ctx, nil)
@@ -43,17 +54,18 @@ func Load(ctx context.Context, db *sql.DB, uid int64) (History, error) {
 	}
 	defer tx.Rollback()
 	var first string
-	err = tx.QueryRowContext(ctx, `SELECT COALESCE(r.version,0),COALESCE(r.name,''),count(p.id),COALESCE(min(substr(p.completed_at,1,4)),'')
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(r.version,0),COALESCE(r.name,''),count(p.id),COALESCE(min(CAST(p.completed_at AS TEXT)),'')
  FROM users u LEFT JOIN reading_rounds r ON r.user_id=u.id
  LEFT JOIN reading_progress p ON p.user_id=u.id AND p.completed=1 WHERE u.id=? GROUP BY u.id`, uid).Scan(&h.Version, &h.Name, &h.Completed, &first)
 	if err != nil {
 		return h, err
 	}
 	if h.Name == "" {
-		if first == "" {
-			first = time.Now().In(Jakarta).Format("2006")
+		started := CompletionTime(first)
+		if started.IsZero() {
+			started = time.Now().In(Jakarta)
 		}
-		h.Name = "Bacaan " + first
+		h.Name = started.Format("Bacaan 2006")
 	}
 	if h.Completed == 365 {
 		h.Finished++

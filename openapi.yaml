@@ -117,8 +117,8 @@ paths:
         Menyimpan status bacaan hingga 400 hari unik dalam satu permintaan.
         `dayOfYear` harus antara 1 dan 365, tanpa duplikat, dan `updatedAt`
         harus bilangan bulat positif (epoch milliseconds, misalnya `Date.now()`).
-        Jika `updatedAt` lebih kecil dari `version` putaran aktif, perubahan
-        diabaikan dan respons berisi status saat ini (false jika belum ada).
+        Kirim `roundVersion` dari snapshot saat perubahan dibuat. Nilai yang
+        tidak dikirim dianggap 0 (putaran pertama). Jam perangkat tidak menentukan putaran.
         Setelah menerima respons, ambil snapshot lengkap dengan `since=0`.
       security:
         - BearerAuth: []
@@ -137,6 +137,8 @@ paths:
                 $ref: "#/components/schemas/ProgressResponse"
         "400":
           description: JSON tidak valid, `dayOfYear` di luar 1–365, duplikat hari, `updatedAt <= 0`, atau lebih dari 400 item.
+        "409":
+          description: Putaran berubah. Seluruh batch ditolak. Ambil snapshot baru tanpa mengirim ulang perubahan lama.
         "401":
           description: Token tidak ada, tidak valid, atau sudah dicabut.
   /api/v1/rounds:
@@ -352,8 +354,9 @@ components:
           example: 1738368000200
     ProgressResponse:
       type: object
-      required: [serverTime, items]
+      required: [serverTime, roundVersion, items]
       properties:
+        roundVersion: {type: integer, format: int64, minimum: 0}
         serverTime:
           type: integer
           format: int64
@@ -368,6 +371,7 @@ components:
       required: [items]
       additionalProperties: false
       properties:
+        roundVersion: {type: integer, format: int64, minimum: 0, default: 0}
         items:
           type: array
           maxItems: 400

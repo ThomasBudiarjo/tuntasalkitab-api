@@ -55,8 +55,9 @@ type progress struct {
 	UpdatedAt int64 `json:"updatedAt"`
 }
 type progressResponse struct {
-	ServerTime int64      `json:"serverTime"`
-	Items      []progress `json:"items"`
+	ServerTime   int64      `json:"serverTime"`
+	RoundVersion int64      `json:"roundVersion"`
+	Items        []progress `json:"items"`
 }
 
 func main() {
@@ -407,20 +408,26 @@ func (s *server) getProgress(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "only full snapshots (since=0) are supported", 400)
 		return
 	}
-	rows, err := s.db.QueryContext(r.Context(), `SELECT day_of_year,completed FROM reading_progress WHERE user_id=? ORDER BY day_of_year`, r.Context().Value(userKey{}))
+	// Read the version and rows in one snapshot, including empty rounds.
+	rows, err := s.db.QueryContext(r.Context(), `SELECT COALESCE(r.version,0),COALESCE(p.day_of_year,0),COALESCE(p.completed,0)
+		FROM users u LEFT JOIN reading_rounds r ON r.user_id=u.id
+		LEFT JOIN reading_progress p ON p.user_id=u.id WHERE u.id=? ORDER BY p.day_of_year`, r.Context().Value(userKey{}))
 	if err != nil {
 		fail(w, err)
 		return
 	}
 	defer rows.Close()
 	items := []progress{}
+	var version int64
 	for rows.Next() {
 		var item progress
-		if err = rows.Scan(&item.Day, &item.Completed); err != nil {
+		if err = rows.Scan(&version, &item.Day, &item.Completed); err != nil {
 			fail(w, err)
 			return
 		}
-		items = append(items, item)
+		if item.Day != 0 {
+			items = append(items, item)
+		}
 	}
 	if err = rows.Err(); err != nil {
 		fail(w, err)
@@ -432,17 +439,18 @@ func (s *server) getProgress(w http.ResponseWriter, r *http.Request) {
 	for i := range items {
 		items[i].UpdatedAt = readTime
 	}
-	respond(w, progressResponse{readTime, items})
+	respond(w, progressResponse{ServerTime: readTime, RoundVersion: version, Items: items})
 }
 
 func (s *server) pushProgress(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Items []progress `json:"items"`
+		RoundVersion int64      `json:"roundVersion"`
+		Items        []progress `json:"items"`
 	}
 	if !decode(w, r, &req) {
 		return
 	}
-	if req.Items == nil || len(req.Items) > 400 {
+	if req.RoundVersion < 0 || req.Items == nil || len(req.Items) > 400 {
 		http.Error(w, "invalid items", 400)
 		return
 	}
@@ -462,22 +470,21 @@ func (s *server) pushProgress(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback()
 	uid := r.Context().Value(userKey{})
 	var version int64
-	if err := tx.QueryRowContext(r.Context(), `SELECT COALESCE((SELECT version FROM reading_rounds WHERE user_id=?),0)`, uid).Scan(&version); err != nil {
+	if err := tx.QueryRowContext(r.Context(), `SELECT COALESCE(r.version,0) FROM users u LEFT JOIN reading_rounds r ON r.user_id=u.id WHERE u.id=?`, uid).Scan(&version); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "unauthorized", 401)
+			return
+		}
 		fail(w, err)
 		return
 	}
-	result := progressResponse{Items: make([]progress, 0, len(req.Items))}
+	// Missing versions identify legacy clients on their initial round only.
+	if req.RoundVersion != version {
+		http.Error(w, "round changed; reload progress", 409)
+		return
+	}
+	result := progressResponse{RoundVersion: version, Items: make([]progress, 0, len(req.Items))}
 	for _, p := range req.Items {
-		if p.UpdatedAt < version {
-			// Echo the active round's value instead of replaying an older offline edit.
-			err := tx.QueryRowContext(r.Context(), `SELECT COALESCE((SELECT completed FROM reading_progress WHERE user_id=? AND day_of_year=?),0)`, uid, p.Day).Scan(&p.Completed)
-			if err != nil {
-				fail(w, err)
-				return
-			}
-			result.Items = append(result.Items, p)
-			continue
-		}
 		var completedAt any
 		if p.Completed {
 			completedAt = time.Now().UTC().Format("2006-01-02 15:04:05")

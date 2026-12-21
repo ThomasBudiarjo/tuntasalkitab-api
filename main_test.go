@@ -265,12 +265,26 @@ func TestRoundsAndOfflineProgress(t *testing.T) {
 	if restored.Version <= h.Version || restored.Name != "First" || restored.Completed != 1 || len(restored.Archives) != 0 {
 		t.Fatalf("after restore: %+v", restored)
 	}
-	// Ignore both stale edits, but accept the edit at the exact switch time.
-	body := fmt.Sprintf(`{"items":[{"dayOfYear":12,"completed":false,"updatedAt":%d},{"dayOfYear":15,"completed":true,"updatedAt":1},{"dayOfYear":22,"completed":true,"updatedAt":%d}]}`, h.Version, restored.Version)
+	// Even a fast clock cannot move pending edits across a start or restore.
+	for _, prefix := range []string{"", fmt.Sprintf(`"roundVersion":%d,`, h.Version)} {
+		body := `{` + prefix + `"items":[{"dayOfYear":12,"completed":false,"updatedAt":9999999999999},{"dayOfYear":15,"completed":true,"updatedAt":9999999999999}]}`
+		if w := request(s, "POST", "/api/v1/progress", body, auth.AccessToken); w.Code != 409 {
+			t.Errorf("stale push: %d %s", w.Code, w.Body)
+		}
+	}
+	w = request(s, "GET", "/api/v1/progress", "", auth.AccessToken)
+	var latest struct {
+		RoundVersion int64 `json:"roundVersion"`
+	}
+	if json.Unmarshal(w.Body.Bytes(), &latest) != nil || latest.RoundVersion != restored.Version {
+		t.Fatalf("snapshot version: %s", w.Body)
+	}
+	// A slow clock is fine for edits made against the current snapshot.
+	body := fmt.Sprintf(`{"roundVersion":%d,"items":[{"dayOfYear":22,"completed":true,"updatedAt":1}]}`, latest.RoundVersion)
 	w = request(s, "POST", "/api/v1/progress", body, auth.AccessToken)
 	var echo progressResponse
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &echo) != nil || echo.ServerTime <= 0 || len(echo.Items) != 3 ||
-		echo.Items[0] != (progress{12, true, echo.ServerTime}) || echo.Items[1] != (progress{15, false, echo.ServerTime}) || echo.Items[2] != (progress{22, true, echo.ServerTime}) {
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &echo) != nil || echo.ServerTime <= 0 || len(echo.Items) != 1 ||
+		echo.Items[0] != (progress{22, true, echo.ServerTime}) {
 		t.Fatalf("echo: %d %s", w.Code, w.Body)
 	}
 	w = request(s, "GET", "/api/v1/progress?since=0", "", auth.AccessToken)
