@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ThomasBudiarjo/tuntasalkitab-api/internal/rounds"
 	"github.com/go-chi/chi/v5"
 	"github.com/golang-jwt/jwt/v5"
 	_ "github.com/tursodatabase/libsql-client-go/libsql"
@@ -54,8 +55,9 @@ type progress struct {
 	UpdatedAt int64 `json:"updatedAt"`
 }
 type progressResponse struct {
-	ServerTime int64      `json:"serverTime"`
-	Items      []progress `json:"items"`
+	ServerTime   int64      `json:"serverTime"`
+	RoundVersion int64      `json:"roundVersion"`
+	Items        []progress `json:"items"`
 }
 
 func main() {
@@ -134,10 +136,16 @@ func (s *server) routes() http.Handler {
 		r.Post("/auth/google", s.google)
 		r.Post("/auth/refresh", s.refresh)
 		r.Group(func(r chi.Router) {
-			r.Use(s.authenticate)
+			r.Use(s.authenticate(true))
 			r.Get("/me", s.getMe)
 			r.Get("/progress", s.getProgress)
 			r.Post("/progress", s.pushProgress)
+		})
+		r.Group(func(r chi.Router) {
+			r.Use(s.authenticate(false))
+			r.Get("/rounds", s.getRounds)
+			r.Post("/rounds/start", s.switchRound(false))
+			r.Post("/rounds/restore", s.switchRound(true))
 		})
 	})
 	return r
@@ -293,36 +301,38 @@ type userKey struct{}
 
 const apiTokenPrefix = "ta_"
 
-func (s *server) authenticate(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		header := r.Header.Get("Authorization")
-		if !strings.HasPrefix(header, "Bearer ") {
-			http.Error(w, "unauthorized", 401)
-			return
-		}
-		token := strings.TrimPrefix(header, "Bearer ")
-		if strings.HasPrefix(token, apiTokenPrefix) {
-			id, ok := s.authenticateAPIToken(r.Context(), token)
-			if !ok {
+func (s *server) authenticate(allowPersonal bool) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			header := r.Header.Get("Authorization")
+			if !strings.HasPrefix(header, "Bearer ") {
+				http.Error(w, "unauthorized", 401)
+				return
+			}
+			token := strings.TrimPrefix(header, "Bearer ")
+			if allowPersonal && strings.HasPrefix(token, apiTokenPrefix) {
+				id, ok := s.authenticateAPIToken(r.Context(), token)
+				if !ok {
+					http.Error(w, "unauthorized", 401)
+					return
+				}
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey{}, id)))
+				return
+			}
+			claims := &jwt.RegisteredClaims{}
+			_, err := jwt.ParseWithClaims(token, claims, func(t *jwt.Token) (any, error) { return s.secret, nil }, jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer("tuntasalkitab-api"), jwt.WithAudience("tuntasalkitab-android"), jwt.WithExpirationRequired())
+			if err != nil {
+				http.Error(w, "unauthorized", 401)
+				return
+			}
+			id, err := strconv.ParseInt(claims.Subject, 10, 64)
+			if err != nil || id <= 0 {
 				http.Error(w, "unauthorized", 401)
 				return
 			}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey{}, id)))
-			return
-		}
-		claims := &jwt.RegisteredClaims{}
-		_, err := jwt.ParseWithClaims(token, claims, func(t *jwt.Token) (any, error) { return s.secret, nil }, jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer("tuntasalkitab-api"), jwt.WithAudience("tuntasalkitab-android"), jwt.WithExpirationRequired())
-		if err != nil {
-			http.Error(w, "unauthorized", 401)
-			return
-		}
-		id, err := strconv.ParseInt(claims.Subject, 10, 64)
-		if err != nil || id <= 0 {
-			http.Error(w, "unauthorized", 401)
-			return
-		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey{}, id)))
-	})
+		})
+	}
 }
 
 func (s *server) authenticateAPIToken(ctx context.Context, token string) (int64, bool) {
@@ -356,25 +366,68 @@ func (s *server) getMe(w http.ResponseWriter, r *http.Request) {
 	respond(w, u)
 }
 
+func (s *server) getRounds(w http.ResponseWriter, r *http.Request) {
+	history, err := rounds.Load(r.Context(), s.db, r.Context().Value(userKey{}).(int64))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	respond(w, history)
+}
+
+func (s *server) switchRound(restore bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Version   *int64 `json:"version"`
+			Name      string `json:"name"`
+			RestoreID int64  `json:"restoreId"`
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		if req.Version == nil || *req.Version < 0 || req.RestoreID < 0 || restore != (req.RestoreID > 0) {
+			http.Error(w, "invalid round request", 400)
+			return
+		}
+		err := rounds.Switch(r.Context(), s.db, r.Context().Value(userKey{}).(int64), *req.Version, req.Name, req.RestoreID)
+		switch {
+		case err == nil:
+			w.WriteHeader(http.StatusNoContent)
+		case errors.Is(err, rounds.ErrInvalid):
+			http.Error(w, "invalid round request", 400)
+		case errors.Is(err, rounds.ErrConflict):
+			http.Error(w, "reload round history", 409)
+		default:
+			fail(w, err)
+		}
+	}
+}
+
 func (s *server) getProgress(w http.ResponseWriter, r *http.Request) {
 	if q := r.URL.Query().Get("since"); q != "" && q != "0" {
 		http.Error(w, "only full snapshots (since=0) are supported", 400)
 		return
 	}
-	rows, err := s.db.QueryContext(r.Context(), `SELECT day_of_year,completed FROM reading_progress WHERE user_id=? ORDER BY day_of_year`, r.Context().Value(userKey{}))
+	// Read the version and rows in one snapshot, including empty rounds.
+	rows, err := s.db.QueryContext(r.Context(), `SELECT COALESCE(r.version,0),COALESCE(p.day_of_year,0),COALESCE(p.completed,0)
+		FROM users u LEFT JOIN reading_rounds r ON r.user_id=u.id
+		LEFT JOIN reading_progress p ON p.user_id=u.id WHERE u.id=? ORDER BY p.day_of_year`, r.Context().Value(userKey{}))
 	if err != nil {
 		fail(w, err)
 		return
 	}
 	defer rows.Close()
 	items := []progress{}
+	var version int64
 	for rows.Next() {
 		var item progress
-		if err = rows.Scan(&item.Day, &item.Completed); err != nil {
+		if err = rows.Scan(&version, &item.Day, &item.Completed); err != nil {
 			fail(w, err)
 			return
 		}
-		items = append(items, item)
+		if item.Day != 0 {
+			items = append(items, item)
+		}
 	}
 	if err = rows.Err(); err != nil {
 		fail(w, err)
@@ -386,17 +439,18 @@ func (s *server) getProgress(w http.ResponseWriter, r *http.Request) {
 	for i := range items {
 		items[i].UpdatedAt = readTime
 	}
-	respond(w, progressResponse{readTime, items})
+	respond(w, progressResponse{ServerTime: readTime, RoundVersion: version, Items: items})
 }
 
 func (s *server) pushProgress(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Items []progress `json:"items"`
+		RoundVersion int64      `json:"roundVersion"`
+		Items        []progress `json:"items"`
 	}
 	if !decode(w, r, &req) {
 		return
 	}
-	if req.Items == nil || len(req.Items) > 400 {
+	if req.RoundVersion < 0 || req.Items == nil || len(req.Items) > 400 {
 		http.Error(w, "invalid items", 400)
 		return
 	}
@@ -414,14 +468,29 @@ func (s *server) pushProgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	result := progressResponse{Items: make([]progress, 0, len(req.Items))}
+	uid := r.Context().Value(userKey{})
+	var version int64
+	if err := tx.QueryRowContext(r.Context(), `SELECT COALESCE(r.version,0) FROM users u LEFT JOIN reading_rounds r ON r.user_id=u.id WHERE u.id=?`, uid).Scan(&version); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "unauthorized", 401)
+			return
+		}
+		fail(w, err)
+		return
+	}
+	// Missing versions identify legacy clients on their initial round only.
+	if req.RoundVersion != version {
+		http.Error(w, "round changed; reload progress", 409)
+		return
+	}
+	result := progressResponse{RoundVersion: version, Items: make([]progress, 0, len(req.Items))}
 	for _, p := range req.Items {
 		var completedAt any
 		if p.Completed {
 			completedAt = time.Now().UTC().Format("2006-01-02 15:04:05")
 		}
 		_, err = tx.ExecContext(r.Context(), `INSERT INTO reading_progress (user_id,day_of_year,completed,completed_at) VALUES (?,?,?,?)
-		ON CONFLICT(user_id,day_of_year) DO UPDATE SET completed=excluded.completed,completed_at=excluded.completed_at`, r.Context().Value(userKey{}), p.Day, p.Completed, completedAt)
+		ON CONFLICT(user_id,day_of_year) DO UPDATE SET completed=excluded.completed,completed_at=excluded.completed_at`, uid, p.Day, p.Completed, completedAt)
 		if err != nil {
 			fail(w, err)
 			return
