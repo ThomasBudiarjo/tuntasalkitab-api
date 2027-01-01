@@ -119,6 +119,8 @@ paths:
         harus bilangan bulat positif (epoch milliseconds, misalnya `Date.now()`).
         Kirim `roundVersion` dari snapshot saat perubahan dibuat. Nilai yang
         tidak dikirim dianggap 0 (putaran pertama). Jam perangkat tidak menentukan putaran.
+        `updatedAt` disimpan sebagai waktu centang untuk hari yang baru selesai.
+        Hari yang sudah selesai tetap memakai waktu centang yang tersimpan.
         Setelah menerima respons, ambil snapshot lengkap dengan `since=0`.
       security:
         - BearerAuth: []

@@ -49,6 +49,10 @@ type user struct {
 	Email string `json:"email"`
 	Name  string `json:"name"`
 }
+
+// firstRelease is when the website launched; no day was checked before it.
+var firstRelease = time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC)
+
 type progress struct {
 	Day       int   `json:"dayOfYear"`
 	Completed bool  `json:"completed"`
@@ -487,10 +491,19 @@ func (s *server) pushProgress(w http.ResponseWriter, r *http.Request) {
 	for _, p := range req.Items {
 		var completedAt any
 		if p.Completed {
-			completedAt = time.Now().UTC().Format("2006-01-02 15:04:05")
+			// The device's time is when the day was checked; a push can arrive much
+			// later. Ignore clocks that are ahead or predate the first release.
+			checked, received := time.UnixMilli(p.UpdatedAt), time.Now()
+			if checked.After(received) || checked.Before(firstRelease) {
+				checked = received
+			}
+			completedAt = checked.UTC().Format("2006-01-02 15:04:05")
 		}
+		// Apps resend every checked day after sign-in, with pull times instead of
+		// check times. A day that is already completed keeps its stored time.
 		_, err = tx.ExecContext(r.Context(), `INSERT INTO reading_progress (user_id,day_of_year,completed,completed_at) VALUES (?,?,?,?)
-		ON CONFLICT(user_id,day_of_year) DO UPDATE SET completed=excluded.completed,completed_at=excluded.completed_at`, uid, p.Day, p.Completed, completedAt)
+		ON CONFLICT(user_id,day_of_year) DO UPDATE SET completed=excluded.completed,
+		completed_at=CASE WHEN excluded.completed AND reading_progress.completed THEN reading_progress.completed_at ELSE excluded.completed_at END`, uid, p.Day, p.Completed, completedAt)
 		if err != nil {
 			fail(w, err)
 			return

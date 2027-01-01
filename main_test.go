@@ -178,6 +178,59 @@ func TestAuthAndProgressSync(t *testing.T) {
 	}
 }
 
+func TestPushKeepsCheckTimes(t *testing.T) {
+	s, db := testServer(t)
+	w := request(s, "POST", "/api/v1/auth/google", `{"idToken":"valid"}`, "")
+	var auth struct{ AccessToken string }
+	if err := json.Unmarshal(w.Body.Bytes(), &auth); err != nil {
+		t.Fatal(err)
+	}
+	push := func(items string) {
+		t.Helper()
+		if w := request(s, "POST", "/api/v1/progress", `{"items":[`+items+`]}`, auth.AccessToken); w.Code != 200 {
+			t.Fatalf("push: %d %s", w.Code, w.Body)
+		}
+	}
+	stored := func(day int) string {
+		t.Helper()
+		var at string
+		if err := db.QueryRow(`SELECT COALESCE(CAST(completed_at AS TEXT),'') FROM reading_progress WHERE user_id=1 AND day_of_year=?`, day).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	want := func(day int, at string) {
+		t.Helper()
+		if got := stored(day); got != at {
+			t.Errorf("day %d: stored %q, want %q", day, got, at)
+		}
+	}
+	start := time.Now().UTC().Truncate(time.Second)
+
+	// A new check keeps the device's time. Signing in again resends every
+	// checked day, which must not move dates that are already stored.
+	push(`{"dayOfYear":12,"completed":true,"updatedAt":1790000000000},{"dayOfYear":25,"completed":true,"updatedAt":1772368245999}`)
+	want(12, "2025-02-01 00:00:00")
+	want(25, "2026-03-01 12:30:45")
+	push(`{"dayOfYear":25,"completed":true,"updatedAt":1790000000000}`)
+	want(25, "2026-03-01 12:30:45")
+
+	// Unchecking clears the time, so checking again is a new check.
+	push(`{"dayOfYear":25,"completed":false,"updatedAt":1775000000000}`)
+	want(25, "")
+	push(`{"dayOfYear":25,"completed":true,"updatedAt":1775046645000}`)
+	want(25, "2026-04-01 12:30:45")
+
+	// A device clock that is clearly wrong falls back to the server's time.
+	push(`{"dayOfYear":40,"completed":true,"updatedAt":1},{"dayOfYear":41,"completed":true,"updatedAt":9999999999999}`)
+	for _, day := range []int{40, 41} {
+		at, err := time.Parse("2006-01-02 15:04:05", stored(day))
+		if err != nil || at.Before(start) || at.After(time.Now().UTC()) {
+			t.Errorf("day %d: stored %q, want the current time (%v)", day, stored(day), err)
+		}
+	}
+}
+
 func TestValidationAndPlan(t *testing.T) {
 	s, _ := testServer(t)
 	w := request(s, "POST", "/api/v1/auth/google", `{"idToken":"valid"}`, "")
